@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#152535">
+<title>网络诊断工作台 · NetDiag</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<script defer src="/static/app.js"></script>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <a class="brand" href="#workspace"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span><strong>NetDiag</strong><small>网络仿真与诊断</small></span></a>
+    <nav aria-label="平台导航">
+      <a class="nav-link active" data-route="workspace" href="#workspace" aria-current="page"><span aria-hidden="true">⊞</span>诊断工作台</a>
+      <a class="nav-link" data-route="injection" href="#injection"><span aria-hidden="true">⊕</span>故障注入</a>
+      <a class="nav-link" data-route="history" href="#history"><span aria-hidden="true">◷</span>运行记录</a>
+      <a class="nav-link" data-route="evaluation" href="#evaluation"><span aria-hidden="true">▥</span>实验评测</a>
+    </nav>
+    <div class="service-card">
+      <h2>诊断服务</h2>
+      <div><span class="dot ready"></span><span>规则引擎</span><small>可用</small></div>
+      <div><span class="dot" id="small-dot"></span><span>7B 模型</span><small id="small-state">检查中</small></div>
+      <div><span class="dot" id="large-dot"></span><span>30B 模型</span><small id="large-state">检查中</small></div>
+    </div>
+    <div class="sidebar-foot"><span class="dot ready"></span> Mininet 本地仿真</div>
+  </aside>
+  <main>
+    <header class="topbar">
+      <span class="breadcrumb">NetDiag <span>/</span> <b id="breadcrumb">诊断工作台</b></span>
+      <span id="connection" class="connection"><span class="dot"></span><span>正在连接</span></span>
+    </header>
+    <div class="content">
+      <section id="workspace" data-view="workspace">
+        <div class="page-head">
+          <div><h1>网络诊断工作台</h1><p>在隔离拓扑里复现故障，追踪检测证据与恢复结果。</p></div>
+          <div class="action-strip"><a class="secondary" href="#injection">配置故障</a><button id="download" class="secondary" disabled>↓ 导出运行记录</button></div>
+        </div>
+        <div class="stats" aria-label="最近一次诊断指标">
+          <article class="stat"><div class="stat-icon teal" aria-hidden="true">◎</div><div><span>诊断结论</span><strong id="stat-fault">待运行</strong></div></article>
+          <article class="stat"><div class="stat-icon blue" aria-hidden="true">◷</div><div><span>诊断耗时</span><strong id="stat-time">—</strong></div></article>
+          <article class="stat"><div class="stat-icon violet" aria-hidden="true">↗</div><div><span>工具探测</span><strong id="stat-probes">—</strong></div></article>
+          <article class="stat"><div class="stat-icon green" aria-hidden="true">✓</div><div><span>恢复验证</span><strong id="stat-restore">—</strong></div></article>
+        </div>
+        <div class="workspace-grid">
+          <article class="topology">
+            <div class="topology-head">
+              <div><h2>网络拓扑</h2><p>点击节点查看地址与所在链路</p></div>
+              <span class="topology-count" id="topology-count">拓扑加载中</span>
+            </div>
+            <div id="graph" class="graph">
+              <canvas aria-hidden="true"></canvas>
+              <div id="nodes"></div>
+            </div>
+            <div class="graph-footer">
+              <div class="legend" aria-label="图例"><span><i class="legend-line"></i>链路</span><span><i class="legend-line observed"></i>检测路径</span><span><i class="legend-line fault"></i>定位结果</span></div>
+              <span id="node-detail">点击拓扑节点查看信息</span>
+            </div>
+          </article>
+          <article class="panel control">
+            <div class="panel-head"><div><h2>仿真控制</h2><p>选择场景并启动一次诊断</p></div><span class="control-icon" aria-hidden="true">≋</span></div>
+            <div id="manual-notice" class="recommendation" hidden>自定义故障保持生效。诊断完成后，请到故障注入页恢复环境。</div>
+            <div id="preset-controls">
+            <label for="scenario">预设场景</label>
+            <select id="scenario" disabled></select>
+            <label for="variant">实例</label>
+            <select id="variant" disabled></select>
+            <p class="scene-detail" id="scene-detail"></p>
+            </div>
+            <label for="strategy">诊断策略</label>
+            <select id="strategy" disabled></select>
+            <p class="strategy-detail" id="strategy-detail"></p>
+            <button class="primary" id="start" disabled><span aria-hidden="true">▶</span> 启动诊断</button>
+            <div class="control-status" id="control-status" role="status"><span class="dot"></span> 等待启动</div>
+          </article>
+        </div>
+        <div class="details-grid">
+          <article class="panel">
+            <div class="panel-head"><div><h2>诊断时间线</h2><p>从建立基线到恢复复测</p></div><span id="run-phase" class="pill">待运行</span></div>
+            <ol id="timeline" class="timeline"><li class="empty">运行后显示过程与模型切换事件。</li></ol>
+          </article>
+          <article class="panel">
+            <div class="panel-head"><div><h2>检测证据</h2><p id="evidence-note">支持展开命令的实际输出</p></div><span id="evidence-count" class="pill">0 项</span></div>
+            <div id="evidence" class="evidence"><p class="empty">等待第一条探测结果。</p></div>
+            <div id="recommendation" class="recommendation" hidden></div>
+            <div id="comparison" hidden></div>
+          </article>
+        </div>
+      </section>
+      <section id="injection" data-view="injection" hidden>
+        <div class="page-head"><div><h1>故障注入实验室</h1><p>选择虚拟链路或服务，注入后回工作台独立诊断。</p></div><a class="secondary" href="#workspace">进入诊断工作台 →</a></div>
+        <div class="workspace-grid">
+          <article class="panel">
+            <div class="panel-head"><div><h2>故障清单</h2><p>每处最多一条，可同时注入到多个位置</p></div><span class="pill" id="injection-phase">待配置</span></div>
+            <div id="fault-list" class="table-space"></div>
+            <p class="recommendation" id="injection-status" role="status">添加故障后，点击「注入并保持」。</p>
+            <div class="action-strip lab-actions"><button id="apply-injection" class="primary" disabled>注入并保持</button><button id="reset-injection" class="secondary" disabled>恢复并复测</button></div>
+          </article>
+          <article class="panel control">
+            <div class="panel-head"><div><h2>添加故障</h2><p>故障仅作用在 Mininet 虚拟网络</p></div></div>
+            <label for="fault-type">故障类型</label><select id="fault-type"></select>
+            <label for="fault-location">作用位置</label><select id="fault-location"></select>
+            <div id="fault-param" hidden><label for="fault-value" id="fault-label">参数</label><input id="fault-value" type="number" step="1"></div>
+            <button id="add-fault" class="secondary" disabled>＋ 加入清单</button>
+          </article>
+        </div>
+      </section>
+      <section id="history" data-view="history" hidden>
+        <div class="page-head"><div><h1>运行记录</h1><p>查看已保存的诊断、证据和恢复结果。</p></div><a class="secondary" href="#workspace">返回工作台</a></div>
+        <article class="panel"><div class="panel-head"><div><h2>最近运行</h2><p>保留每次实验的工具输出和诊断事件</p></div></div><div id="history-data" class="table-space"></div></article>
+      </section>
+      <section id="evaluation" data-view="evaluation" hidden>
+        <div class="page-head"><div><h1>实验评测</h1><p>查看代表场景的真实验收和四种策略的批量对比。</p></div><a class="secondary" href="#workspace">返回工作台</a></div>
+        <article class="panel report"><div class="panel-head"><div><h2>规则诊断实测</h2><p>正常对照与五类故障的验收记录</p></div></div><div id="smoke-data" class="table-space"></div></article>
+        <article class="panel report"><div class="panel-head"><div><h2>策略对比</h2><p>规则引擎、仅 7B、仅 30B、大小模型协同</p></div></div><div id="benchmark-data" class="table-space"></div></article>
+      </section>
+    </div>
+  </main>
+</div>
+</body>
+</html>
