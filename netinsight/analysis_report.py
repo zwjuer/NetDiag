@@ -56,7 +56,7 @@ def base_report(run):
                 "此运行没有包含恢复复测。自定义注入可在故障注入页手动恢复。")
     counts = result["model_calls"]
     summary = (f'策略 {run["strategy"]}，诊断耗时 {result["seconds"]:.2f} s，'
-               f'执行 {len(result["probes"])} 次探测，7B 请求 {counts["SMALL"]} 次、30B 请求 {counts["LARGE"]} 次。')
+               f'执行 {len(result["probes"])} 次探测，7B 请求 {counts["SMALL"]} 次、35B 请求 {counts["LARGE"]} 次。')
     sections = [
         {"title":"诊断结论","items":conclusions},
         {"title":"实际探测","items":[evidence_line(p) for p in result["probes"]] or ["本次没有可引用的探测。"]},
@@ -89,17 +89,58 @@ def model_report(run, tier):
     raw = complete(tier,messages,max_tokens=1600).strip()
     if raw.startswith("```") and raw.endswith("```"):
         raw = raw.partition("\n")[2][:-3].strip()
-    payload = json.loads(raw)
-    sections = []
-    for key,title in zip(("reasoning","alternatives","steps","limitations"),HEADINGS):
-        values = payload[key]
-        if not isinstance(values,list) or not 1<=len(values)<=4 or any(not isinstance(v,str) or not v.strip() for v in values):
-            raise ValueError("Invalid report section")
-        sections.append({"title":title,"items":[v.strip()[:700] for v in values]})
+    sections = report_sections(json.loads(raw))
     references = set(re.findall(r"\[E(\d+)\]", " ".join(item for section in sections for item in section["items"])))
     if not references or not references <= probe_ids:
         raise ValueError("Invalid or missing evidence references")
     report = base_report(run)
-    report["source"] = "30B" if tier=="LARGE" else "7B"
+    report["source"] = "35B" if tier=="LARGE" else "7B"
     report["sections"].extend(sections)
     return report
+
+
+def report_sections(payload):
+    sections = []
+    for key, title in zip(("reasoning", "alternatives", "steps", "limitations"), HEADINGS):
+        values = payload[key]
+        if not isinstance(values, list) or not 1 <= len(values) <= 4 or any(
+            not isinstance(value, str) or not value.strip() for value in values
+        ):
+            raise ValueError("Invalid report section")
+        sections.append({"title":title, "items":[value.strip()[:700] for value in values]})
+    return sections
+
+
+def deep_online_report(run, model):
+    from deep_report import generate
+    from lab import EDGES, IPS, SYMPTOM
+
+    result = run["result"]
+    probes = result["probes"]
+    events = run.get("events", [])
+    small = next((event for event in reversed(events) if event["kind"] == "small_conclusion"), None)
+    evidence = [
+        {"id":f'E{probe["id"]}', "command":" ".join(probe.get("command") or [probe["name"]]),
+         "target":f'{probe["source"]} → {probe["target"]}', "output":probe.get("stdout") or "无输出",
+         "status":probe.get("status"), "ok":probe.get("ok"), "elapsed_ms":probe.get("elapsed_ms")}
+        for probe in probes
+    ]
+    base = base_report(run)
+    snapshot = {
+        "mode":"在线仿真 · Mininet", "status":"初步诊断已完成" if result["fault_type"] != "unknown" else "初步诊断证据不足",
+        "symptom":"" if run.get("symptom") == SYMPTOM else (run.get("symptom") or ""),
+        "observed":"；".join(evidence_line(probe) for probe in probes if not probe.get("ok") or
+                            probe.get("link_up") is False or probe.get("loss")) or "现有检测未记录上述可见异常，详见检测证据。",
+        "topology":{"edges":EDGES, "devices":sorted({device for edge in EDGES for device in edge}),
+                    "addresses":IPS, "protocols":["ICMP", "DNS", "HTTP", "Ethernet"]},
+        "evidence":evidence,
+        "tool_log":[{"id":item["id"],"command":item["command"],"target":item["target"],"status":item["status"]}
+                    for item in evidence],
+        "initial":"；".join(base["sections"][0]["items"]),
+        "small_initial":json.dumps(small["findings"], ensure_ascii=False) if small and small["findings"]
+                        else NAMES.get(small["fault_type"], small["fault_type"]) if small
+                        else "未记录可核验的 8B 独立结论。",
+        "seconds":result.get("seconds"), "tool_count":len(probes), "tool_label":"实时探测",
+        "model_calls":result.get("model_calls"), "usage":result.get("usage"),
+    }
+    return generate(snapshot, model)

@@ -1,9 +1,10 @@
 """Bounded, observation-driven agent for the isolated Mininet lab."""
 
 import json
+import re
 import time
 
-from lab import EDGES, IPS, LINKS
+from lab import EDGES, IPS, LINK_IDS, path_links
 
 PATHS = {"s1:s2": {"h1","h3"}, "s2:s3": {"h3","h4"}}
 SERVICES = {"dns_error":("h3/dns","dig","h3"), "web_error":("h4/http","curl","h4")}
@@ -19,7 +20,7 @@ or
 {"kind":"conclusion","findings":[{"type":"web_error","location":"h4/http","evidence":[1,2]}],
  "assessment":"简述证据如何支持结论","next_action":"建议由用户确认的虚拟实验复测"}
 or {"kind":"insufficient","assessment":"简述仍缺的证据"}.
-Tools: ping between virtual hosts, dig to h3, curl or iperf3 to h4, ip_link s1->s2 or s2->s3.
+Tools: ping between virtual hosts, dig to h3, curl or iperf3 to h4, ip_link for any ordered pair of endpoints listed as a topology edge.
 Use ping h1->h3 for s1:s2 and ping h3->h4 for s2:s3. Full packet loss alone does
 not identify a down link: check ip_link. For service failures, use dig h3->h3 or
 curl h4->h4, or verify remote connectivity before blaming a service.
@@ -44,7 +45,7 @@ def tool_args(action):
     if not all(isinstance(item,str) for item in (tool,source,target)) or tool not in TOOLS:
         raise ValueError("Invalid tool specification")
     if tool=="ip_link":
-        allowed = f"{source}:{target}" in LINKS
+        allowed = f"{source}:{target}" in LINK_IDS
     else:
         expected = {"curl":"h4","dig":"h3","iperf3":"h4"}.get(tool,target)
         allowed = source in IPS and target in IPS and target==expected
@@ -61,12 +62,13 @@ def supports(kind, location, probes):
                      and p["ok"] and p.get("loss")==0}
         return place==location and any(p["name"]==tool and p["target"]==host and not p["ok"]
                                         and (p["source"]==host or p["source"] in reachable) for p in probes)
+    if kind=="link_down":
+        return any(p["name"]=="ip_link" and f'{p["source"]}:{p["target"]}'==location
+                   and p.get("link_up") is False for p in probes)
     if location not in PATHS:
         return False
     samples = [p for p in probes if p["name"]=="ping" and {p["source"],p["target"]}==PATHS[location]]
     link = [p.get("link_up") for p in probes if p["name"]=="ip_link" and f'{p["source"]}:{p["target"]}'==location]
-    if kind=="link_down":
-        return False in link and any(p.get("loss")==100 for p in samples)
     if kind=="packet_loss":
         return any(0<(p.get("loss") or 0)<100 for p in samples) or (
             True in link and any(p.get("loss")==100 for p in samples))
@@ -102,7 +104,91 @@ def public_text(action, key, default):
     return value.strip()[:320] if isinstance(value,str) and value.strip() else default
 
 
-def run_agent(strategy, symptom, feedback, probe, notify, finish, observations, events, calls, complete):
+def close_reachable_http(result, observations, symptom, notify, finish, multiple):
+    if multiple or result["name"] != "curl" or not result["ok"]:
+        return None
+    if result.get("stdout","").strip() != "200":
+        return None
+    hosts = re.findall(r"(?<![a-z0-9])h[1-4](?![a-z0-9])",symptom.lower())
+    if hosts[:2] != [result["source"],result["target"]] or len(set(hosts)) != 2:
+        return None
+    if any(not item["ok"] or (item.get("loss") or 0)>0 or item.get("link_up") is False
+           for item in observations):
+        return None
+    message = f'本次未复现访问故障：{result["source"]} → {result["target"]} 的 HTTP 请求返回 200。'
+    notify("agent_assessment",message=message)
+    advice = message + " 若仍出现异常，请在出现时重测。"
+    return finish("normal",evidence=[result["id"]],suggestion=advice) | {
+        "decision_source":"symptom_not_reproduced"
+    }
+
+def close_verified_link(result, observations, probe, notify, finish, multiple, cap):
+    ping_unreachable = result.get("loss") == 100 or (
+        not result["ok"] and result.get("loss") is None and result.get("status") == "observed"
+    )
+    if result["name"] == "ping" and ping_unreachable:
+        checked = {f'{item["source"]}:{item["target"]}' for item in observations if item["name"]=="ip_link"}
+        for edge in path_links(result["source"],result["target"]):
+            if len(observations) >= 6:
+                break
+            if edge in checked:
+                continue
+            notify("agent_plan",message=f"连通性探测失败，读取 {edge} 的接口状态。")
+            probe("ip_link", *edge.split(":"))
+    confirmed = [edge for edge in LINK_IDS if supports("link_down", edge, observations)]
+    if not confirmed:
+        return None
+
+    if multiple:
+        # Check the remaining independent paths and local services before summarizing a compound experiment.
+        for edge, hosts in PATHS.items():
+            if any(item["name"] == "ping" and {item["source"],item["target"]} == hosts for item in observations):
+                continue
+            if len(observations) >= 6:
+                break
+            observed = probe("ping", *sorted(hosts))
+            if observed.get("loss") == 100 and len(observations) < 6:
+                probe("ip_link", *edge.split(":"))
+        for _,tool,host in SERVICES.values():
+            if len(observations) >= 6:
+                break
+            if not any(item["name"] == tool and item["source"] == host and item["target"] == host for item in observations):
+                probe(tool, host, host)
+
+    locations = {edge: ("link_down","packet_loss","high_latency") if edge in PATHS else ("link_down",) for edge in LINK_IDS}
+    if multiple:
+        locations.update({spec[0]:(kind,) for kind,spec in SERVICES.items()})
+    findings = []
+    for location,kinds in locations.items():
+        related = [
+            row for row in observations
+            if (location in LINK_IDS and
+                (row["name"]=="ping" and location in PATHS and {row["source"],row["target"]}==PATHS[location]
+                 or row["name"]=="ip_link" and f'{row["source"]}:{row["target"]}'==location))
+            or (location not in LINK_IDS and row["source"]==row["target"]==location.split("/")[0]
+                and row["name"] in ("dig","curl"))
+        ]
+        for kind in kinds:
+            if kind in ("packet_loss","high_latency") and any(
+                row["name"]=="ping" and set(path_links(row["source"],row["target"])) & set(confirmed)
+                for row in related
+            ):
+                continue
+            if supports(kind, location, related):
+                findings.append({"type":kind,"location":location,"evidence":[row["id"] for row in related]})
+                break
+
+    notify("agent_assessment", message="接口读数显示链路已停用，已按真实观测确认位置。")
+    primary = findings[0] if len(findings)==1 else {}
+    advice = "检查已定位链路的接口状态。恢复后重新检测连通性。"
+    notify("agent_action", message=advice)
+    ids = sorted({i for item in findings for i in item["evidence"]})
+    return finish(primary.get("type","multiple"),primary.get("location"),ids,advice) | {
+        "findings":findings,"decision_source":"verified_observations"
+    }
+
+def run_agent(strategy, symptom, feedback, probe, notify, finish, observations, events, calls, complete,
+              fast_verify=False, multiple=False):
     deadline = time.monotonic()+120
     next_hint = None
     if feedback:
@@ -110,7 +196,7 @@ def run_agent(strategy, symptom, feedback, probe, notify, finish, observations, 
     last_probe = None
     for tier,cap in MODEL_STAGES[strategy]:
         if strategy=="adaptive" and tier=="LARGE":
-            events.append("7B → 30B: continuing from the observed evidence")
+            events.append("7B → 35B: continuing from the observed evidence")
             notify("model_switch", evidence_count=len(observations))
         for _ in range(cap-len(observations)+2):
             if time.monotonic()>=deadline:
@@ -133,11 +219,19 @@ def run_agent(strategy, symptom, feedback, probe, notify, finish, observations, 
                     outcome = "检测收到响应" if result["ok"] else "检测发现异常或未收到响应"
                     next_hint = f'已采集 E{result["id"]}：{outcome}。基于该结果选择下一项。'
                     notify("agent_feedback",message=next_hint)
+                    if fast_verify:
+                        verified = close_verified_link(result,observations,probe,notify,finish,multiple,cap)
+                        if verified is None:
+                            verified = close_reachable_http(result,observations,symptom,notify,finish,multiple)
+                        if verified is not None:
+                            return verified
                 elif action.get("kind")=="conclusion":
                     findings = conclusion(action,observations)
                     kind = findings[0]["type"] if len(findings)==1 else "multiple" if findings else "normal"
                     location = findings[0]["location"] if len(findings)==1 else None
                     evidence = sorted({i for item in findings for i in item["evidence"]})
+                    if tier == "SMALL":
+                        notify("small_conclusion", findings=findings, fault_type=kind)
                     notify("agent_assessment",message=public_text(action,"assessment","已核对结论与检测证据。"))
                     advice = public_text(action,"next_action","确认后在实验环境中复测。")
                     notify("agent_action",message=advice)
@@ -158,3 +252,6 @@ def run_agent(strategy, symptom, feedback, probe, notify, finish, observations, 
                 break
     notify("agent_assessment",message="未取得足够证据来确认故障。")
     return finish("unknown")
+
+
+

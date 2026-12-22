@@ -1,10 +1,12 @@
 import io
 import json
-from pathlib import Path
+from queue import Queue
+from threading import Thread
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
 from starlette.concurrency import run_in_threadpool
 
 from web import Api, ROOT
@@ -36,6 +38,34 @@ def replay_preview(case_id: str):
     if case is None:
         return JSONResponse({"error":"回放案例不存在"}, status_code=404)
     return {key:case[key] for key in ("name","source","topology","observations","original_entry") if key in case}
+replay_app = FastAPI(title="NetInsight Replay")
+replay_app.add_middleware(CORSMiddleware, allow_origins=["http://127.0.0.1:8015"],
+                          allow_methods=["POST"], allow_headers=["Content-Type"])
+
+@app.post("/api/replay/{case_id}/stream")
+@replay_app.post("/api/replay/{case_id}/stream")
+def stream_replay(case_id: str, body: dict):
+    queue = Queue()
+
+    def run():
+        try:
+            result = replay.diagnose_case(case_id, body, lambda item: queue.put({"event":item}))
+            queue.put({"result":result})
+        except KeyError:
+            queue.put({"error":"回放案例不存在"})
+        except (ValueError, RuntimeError) as exc:
+            queue.put({"error":str(exc)})
+        finally:
+            queue.put(None)
+
+    def frames():
+        Thread(target=run, daemon=True).start()
+        while (frame := queue.get()) is not None:
+            yield json.dumps(frame, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(frames(), media_type="application/x-ndjson",
+                             headers={"Cache-Control":"no-store"})
+
 @app.post("/api/replay/{case_id}")
 def diagnose_replay(case_id: str, body: dict):
     try:
@@ -44,6 +74,20 @@ def diagnose_replay(case_id: str, body: dict):
         return JSONResponse({"error":"回放案例不存在"}, status_code=404)
     except (ValueError, RuntimeError) as error:
         return JSONResponse({"error":str(error)}, status_code=422)
+
+@app.post("/api/replay/{case_id}/report")
+def replay_report(case_id: str, body: dict):
+    case = replay.load().get(case_id)
+    if case is None:
+        return JSONResponse({"error":"回放案例不存在"}, status_code=404)
+    try:
+        return replay.analyze_report(case_id, body.get("run_id"))
+    except KeyError as error:
+        return JSONResponse({"error":str(error.args[0])}, status_code=404)
+    except ValueError as error:
+        return JSONResponse({"error":str(error)}, status_code=422)
+    except (OSError, RuntimeError):
+        return JSONResponse({"error":"模型服务暂不可用，请稍后重试。"}, status_code=503)
 
 @app.api_route("/api/{path:path}", methods=["GET","POST"])
 async def lab_api(path: str, request: Request):
@@ -59,4 +103,6 @@ def index():
     return Response((ROOT/"static"/"index.html").read_bytes(), media_type="text/html")
 
 app.mount("/static", StaticFiles(directory=ROOT/"static"), name="static")
+
+
 

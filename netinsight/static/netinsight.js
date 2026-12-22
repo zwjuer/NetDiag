@@ -1,77 +1,121 @@
 "use strict";
 const ui = id => document.getElementById(id);
-const graphCache = {};
+let replayGraph, replayReport;
+
+function refreshReplayReport() {
+  if (workspace.dataset.source !== "replay") return;
+  ui("analysis-generate").disabled = !replayReport?.ids.length || replayReport.analyzing ||
+    !config?.models.large;
+  ui("analysis-export").disabled = !replayReport;
+  ui("replay-report-source").textContent = replayReport?.model
+    ? replayReport.model + " 分析 · 基于 NIKA 历史观测" : "基于 NIKA 历史观测";
+  ui("replay-report-status").textContent = replayReport?.message || "";
+  renderReportSections(ui("replay-report-sections"), replayReport?.sections || []);
+}
+
+async function generateReplayAnalysis() {
+  const report = replayReport;
+  if (!report?.ids.length || report.analyzing) return;
+  report.analyzing = true;
+  report.message = "正在调用 35B，根据已读取的历史观测生成报告…";
+  refreshReplayReport();
+  try {
+    const data = await api("/api/replay/" + encodeURIComponent(report.id) + "/report", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({run_id:report.runId})
+    });
+    report.model = data.model;
+    report.sections = data.sections;
+    report.reportId = data.id;
+    report.message = "深入分析报告已生成。";
+  } catch (error) {
+    report.message = error.message;
+  } finally {
+    report.analyzing = false;
+    if (replayReport === report) refreshReplayReport();
+  }
+}
+
+function exportReplayAnalysis() {
+  if (replayReport) downloadReport(replayReport.reportId || replayReport.id,
+    ui("replay-report-source").textContent + " · " + replayReport.source, replayReport.sections);
+}
+const workspace = ui("workspace");
+let setupMode = new URLSearchParams(location.search).get("mode")==="replay" ? "replay" : "online";
+const modePicker = ui("setup-mode");
+modePicker.value = setupMode;
+modePicker.onchange = () => {
+  setupMode = modePicker.value;
+  diagnosisLayout();
+  controls();
+};
+function diagnosisLayout() {
+  const result = location.hash === "#diagnosis-result" && !!workspace.dataset.source;
+  workspace.dataset.stage = result ? "result" : "setup";
+  const archived = result && workspace.dataset.source === "replay";
+  workspace.dataset.setup = setupMode;
+  ui("diagnosis-heading").textContent = result ? "诊断结果" : setupMode==="online" ? "在线仿真诊断" : "离线回放诊断";
+  ui("diagnosis-subtitle").textContent = !result ? (setupMode==="online" ? "在 Mininet 中注入故障后，可直接启动诊断。" : "选择一个 NIKA 历史案例，查看资料或启动诊断。")
+    : archived ? "NIKA 历史观测 · 模型逐步读取证据" : "Mininet 在线仿真 · 实时探测";
+  if (!result) workspace.dataset.source = "";
+}
+window.showDiagnosisResult = source => {
+  workspace.dataset.source = source;
+  if (source === "online" && config) {
+    const hosts = Object.keys(config.hosts).length;
+    ui("topology-count").textContent = hosts + " 主机 / " + (new Set(config.edges.flat()).size - hosts) + " 交换机";
+  }
+  location.hash = "diagnosis-result";
+  diagnosisLayout();
+  for (const id of ["run-stats","run-topology","run-details"]) ui(id).hidden=false;
+  ui("diagnosis-grid").classList.remove("collecting");
+  window.scrollTo(0,0);
+};
+addEventListener("hashchange",diagnosisLayout);
+diagnosisLayout();
 async function getInsight(path) {
   const response = await fetch(path);
   if (!response.ok) throw new Error("数据暂不可用");
   return response.json();
 }
-function graph(id, config, findings) {
-  const ids = [...new Set(config.edges.flat())];
-  const elements = ids.map(id => ({data:{id, type:config.hosts[id] ? "host":"switch"}}));
-  for (const [source,target] of config.edges) elements.push({data:{id:source+":"+target,source,target}});
-  for (const element of elements) {
-    const fault = findings.some(item => item === element.data.id || item.split("/")[0] === element.data.id);
-    if (fault) element.classes = "fault";
-  }
-  graphCache[id]?.destroy();
-  const cy = cytoscape({container:ui(id),elements,layout:{name:"breadthfirst",roots:ids.includes("s1") ? "#s1" : undefined,padding:35},
+function drawReplayGraph(edges) {
+  const ids = [...new Set(edges.flat())];
+  const elements = ids.map(id => ({data: {id}}));
+  for (const [source,target] of edges) elements.push({data:{id:source+":"+target,source,target}});
+  replayGraph?.destroy();
+  replayGraph = cytoscape({container:ui("replay-cy"),elements,layout:{name:"breadthfirst",roots:ids.includes("s1") ? "#s1" : undefined,padding:35},
     style:[
       {selector:"node",style:{"label":"data(id)","background-color":"#55cdb5",color:"#e8f3fb","font-size":13,"text-valign":"bottom","text-margin-y":6}},
-      {selector:"node[type = 'host']",style:{"background-color":"#79aef2","shape":"round-rectangle"}},
       {selector:"edge",style:{"line-color":"#5d829b",width:2,"curve-style":"bezier"}},
-      {selector:"node.fault",style:{"background-color":"#ff6c70"}},
-      {selector:"edge.fault",style:{"line-color":"#ff6c70",width:4}},
       {selector:":selected",style:{"border-width":3,"border-color":"#f4cd74"}}
     ]});
-  graphCache[id]=cy;
-  if(id==="full-cy") cy.on("tap","node,edge", e => {
-    const target=e.target, data=target.data();
-    ui("full-cy-detail").textContent=target.isNode() ?
-      data.id+" · "+(config.hosts[data.id] || "交换机")+" · 邻接 "+target.neighborhood("node").map(n=>n.id()).join("、") :
-      data.source+" ↔ "+data.target;
-  });
 }
-async function overview() {
-  const route=location.hash.slice(1) || "overview";
-  if (!["overview","topology"].includes(route)) return;
-  try {
-    const [config,runs]=await Promise.all([getInsight("/api/config"),getInsight("/api/runs")]);
-    if ((location.hash.slice(1)||"overview")!==route) return;
-    const latest=runs.find(item=>item.phase==="completed");
-    const full=latest ? await getInsight("/api/runs/"+latest.id) : null;
-    const results=full?.result;
-    const faults=results?.findings?.map(f=>f.location) || (results?.location ? [results.location] : []);
-    if(route==="topology") return graph("full-cy",config,faults);
-    graph("overview-cy",config,faults);
-    ui("overview-metrics").replaceChildren();
-    for(const [label,value] of [["拓扑节点",new Set(config.edges.flat()).size],["配置链路",config.edges.length],["最近定位异常",faults.length],["模型已配置",[config.models.small,config.models.large].filter(Boolean).length+"/2"]]) {
-      const card=document.createElement("article");card.className="stat";card.textContent=label+" · "+value;ui("overview-metrics").append(card);
-    }
-    const rates=(results?.probes||[]).filter(p=>p.bits_per_second!=null);
-    ui("overview-status").textContent=(faults.length ? "最近定位："+faults.join("、") : "最近记录无已定位异常")+"。"+
-      (rates.length ? " 最近带宽采样："+rates.map(p=>(p.bits_per_second/1e6).toFixed(2)+" Mbps").join("、") : " 当前没有已保存的带宽采样。");
-  } catch(error) { ui("overview-status").textContent=error.message; }
-}
-addEventListener("hashchange",overview);
-overview();
 (async()=>{
-  const output=ui("replay-output"), control=ui("replay-run"), select=ui("replay-case");
+  const select=ui("replay-case");
+  const timeline=ui("timeline"), citations=ui("replay-citations");
+  const report=ui("replay-report-sections");
+  const setPhase=(label, tone="")=>{
+    ui("run-phase").textContent=label;
+    ui("run-phase").className="pill"+(tone ? " "+tone : "");
+  };
   try {
-    const [cases,config]=await Promise.all([getInsight("/api/replay"),getInsight("/api/config")]);
-    cases.forEach(item=>select.add(new Option(item.name+" · "+item.source,item.id)));
+    const cases=await getInsight("/api/replay");
+    select.replaceChildren(...cases.map(item=>new Option(item.name,item.id)));
+    ui("case-load-status").textContent=cases.length ? "" : "暂无已导入的 NIKA 案例。";
     const showCase=async()=>{
       const current=cases.find(item=>item.id===select.value);
-      ui("replay-source").textContent=current ? "历史采集 · "+current.observations+" 条观测 · "+current.source : "";
+      ui("replay-source").textContent=current ? "NIKA 历史采集 · "+current.observations+" 条观测" : "";
       ui("replay-topology").hidden=!current?.topology?.length;
-      if(current?.topology?.length) graph("replay-cy",{edges:current.topology,hosts:{}},[]);
+      ui("topology-count").textContent=current?.topology?.length ? new Set(current.topology.flat()).size+" 节点 / "+current.topology.length+" 链路" : "无拓扑记录";
+      if(current?.topology?.length) drawReplayGraph(current.topology);
       const list=ui("replay-observations");
       list.replaceChildren();
       if(!current) return;
       const id=current.id;
+      const expectedCase = list.dataset.case = id;
       try {
         const capture=await getInsight("/api/replay/"+encodeURIComponent(id));
-        if(select.value!==id) return;
+        if(list.dataset.case!==expectedCase) return;
         const origin=document.createElement("a");
         origin.href=capture.source;
         origin.textContent="查看原始数据发布页";
@@ -84,45 +128,150 @@ overview();
         for(const observation of capture.observations) {
           const row=document.createElement("details");
           const title=document.createElement("summary");
-          title.textContent=[observation.id,observation.tool,observation.timestamp].filter(Boolean).join(" · ");
+          title.append(node("code", observation.tool || "观测"), node("span", observation.id));
+          if (observation.timestamp) title.append(node("small", observation.timestamp));
           const output=document.createElement("pre");
           const target=observation.target;
           output.textContent=(target ? "检测参数 "+(typeof target==="string" ? target : JSON.stringify(target))+"\n\n" : "")+
             (typeof observation.output==="string" ? observation.output : JSON.stringify(observation.output,null,2));
+          row.dataset.evidenceId=observation.id;
           row.append(title,output);
           list.append(row);
         }
-      } catch(error) { if(select.value===id) list.textContent=error.message; }
+      } catch(error) { if(list.dataset.case===expectedCase) list.textContent=error.message; }
     };
-    select.onchange=showCase;
-    const setMode = offline => {
-      ui("online-mode").hidden = offline;
-      ui("offline-mode").hidden = !offline;
-      ui("mode-online").setAttribute("aria-pressed",String(!offline));
-      ui("mode-replay").setAttribute("aria-pressed",String(offline));
-      if(offline) showCase();
+
+    select.onchange=controls;
+    controls();
+    ui("replay-preview").hidden=!cases.length;
+    const showReplayView=(running)=>{
+      window.showDiagnosisResult("replay");
+      showSymptomSummary(ui("symptom").value.trim());
+      ui("timeline-scroll").scrollTop=0;
+      ui("evidence-scroll").scrollTop=0;
+      timeline.replaceChildren(running ? timelineItem("开始分析 NIKA 历史观测", "", new Date().toISOString()) :
+        node("li", "启动诊断后显示模型推理与历史观测读取过程。", "empty"));
+      citations.replaceChildren();
+      replayReport=null;
+      refreshReplayReport();
+      ui("analysis-panel").hidden=ui("analysis-jump").hidden=!running;
+      ui("stat-fault").textContent=running ? "正在诊断" : "案例资料";
+      ui("stat-time").textContent="—";
+      ui("stat-probes").textContent=running ? "0 条" : "—";
+      ui("stat-restore").textContent="历史回放";
+      setPhase(running ? "正在诊断" : "未启动");
+      ui("evidence-count").textContent="历史观测";
+      ui("evidence-note").textContent="NIKA 历史检测输出，可展开查看";
+      status(running ? "正在分析历史观测…" : "可启动所选案例的诊断。");
+      showCase();
     };
-    ui("mode-online").onclick=()=>setMode(false);
-    ui("mode-replay").onclick=()=>setMode(true);
-    if(new URLSearchParams(location.search).get("mode")==="replay") setMode(true);
-    const picker=ui("replay-strategy");
-    const required={adaptive:["small","large"],"7b_only":["small"],"30b_only":["large"]};
-    for(const option of picker.options) option.disabled=required[option.value].some(tier=>!config.models[tier]);
-    const available=[...picker.options].find(option=>!option.disabled);
-    if(available) picker.value=available.value;
-    if(!available) ui("replay-model-status").textContent="vLLM 模型待配置。仍可浏览案例及原始观测。";
-    control.disabled=!cases.length || !available;
-    output.textContent=cases.length ? "请选择已采集的案例。" : "暂无导入的 NIKA 观测。";
-    control.onclick=async()=>{
-      control.disabled=true;
-      output.textContent="正在分析历史观测…";
+    ui("replay-preview").onclick=event=>{
+      event.preventDefault();
+      if (workspace.dataset.replayBusy!=="true") showReplayView(false);
+    };
+    window.startReplay=async()=>{
+      if (!select.value || workspace.dataset.replayBusy==="true") return;
+      const caseId=select.value;
+      workspace.dataset.replayBusy="true";
+      showReplayView(true);
+      controls();
+      const started=performance.now();
+      let reads=0, finished=false;
+      const append=(message, stage, tone, at=new Date().toISOString())=>{
+        timeline.append(timelineItem(message, stage, at, tone));
+      };
+      const tell=event=>{
+        const tier={SMALL:"8B",LARGE:"35B"}[event.tier] || "模型";
+        const at=event.at || new Date().toISOString();
+        switch(event.status) {
+          case "model": append(tier+" 推理请求 #"+event.round, "模型推理", "model", at); break;
+          case "archived":
+            if (event.purpose) append(event.purpose, "制定计划", "", at);
+            append([event.read,event.tool].filter(Boolean).join(" · "), "读取历史观测", "read", at);
+            ui("stat-probes").textContent=++reads+" 条";
+            break;
+          case "already_read": append(event.read+" · 该观测已读取", "调整计划", "adjust", at); break;
+          case "not_captured": append(event.read+" · 该观测未采集", "调整计划", "adjust", at); break;
+          case "switch": append("切换到 "+tier+"，继承 "+event.observations+" 条已读观测", "切换模型", "model", at); break;
+          case "insufficient_evidence": append("当前证据不足", "证据判断", "adjust", at); break;
+          case "invalid_model_response": append("模型响应未通过校验", "调整计划", "adjust", at); break;
+          default: append(event.message || event.status, "", "", at);
+        }
+      };
+      const fail=message=>{
+        finished=true;
+        status("分析未完成","error");
+        ui("stat-fault").textContent="分析未完成";
+        setPhase("失败","error");
+        append(message, "诊断异常", "adjust");
+        renderReportSections(report, [{title:"分析状态",items:[message]}]);
+      };
+      const handle=line=>{
+        if (!line.trim()) return;
+        const frame=JSON.parse(line);
+        if (frame.event) tell(frame.event);
+        if (frame.error) fail(frame.error);
+        if (frame.result) {
+          finished=true;
+          const result=frame.result.result;
+          const references=result.evidence || [];
+          const elapsed=((performance.now()-started)/1000).toFixed(2)+" s";
+          status("历史观测分析已结束。");
+          ui("stat-fault").textContent=result.insufficient ? "证据不足" : "分析完成";
+          ui("stat-time").textContent=elapsed;
+          setPhase("分析完成","success");
+          append("已读取 "+reads+" 条历史观测", "分析完成");
+          replayReport = {
+            id:caseId, runId:frame.result.run_id,
+            source:frame.result.source,
+            ids:frame.result.observations.map(item=>item.id),
+            sections:[
+              {title:"分析结论",items:[result.conclusion]},
+              {title:"引用证据",items:references.length ? references : ["未引用历史观测。"]},
+              {title:"运行记录",items:["读取 "+reads+" 条历史观测","耗时 "+elapsed]}
+            ]
+          };
+          refreshReplayReport();
+          for (const id of references) {
+            const button=node("button", "查看证据 "+id, "secondary");
+            button.type="button";
+            button.onclick=()=>{
+              const row=[...ui("replay-observations").querySelectorAll("details")].find(item=>item.dataset.evidenceId===String(id));
+              if (row) {row.open=true;row.scrollIntoView({block:"center"});}
+            };
+            citations.append(button);
+          }
+        }
+      };
       try {
-        const response=await fetch("/api/replay/"+encodeURIComponent(select.value),{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:ui("replay-strategy").value,symptom:ui("replay-symptom").value.trim()})});
-        const data=await response.json();
-        output.textContent=data.error || JSON.stringify(data,(key,value)=>value==="not_captured_or_already_read"||value==="not_captured" ? "该观测未采集或已读取" : value,2);
-      } catch(error) {output.textContent=error.message;} finally {control.disabled=false;}
+        const path="/api/replay/"+encodeURIComponent(caseId)+"/stream";
+        const options={method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:ui("strategy").value,symptom:ui("symptom").value.trim()})};
+        let response=await fetch(path,options);
+        if(response.status===404) response=await fetch("http://127.0.0.1:8017"+path,options);
+        if(!response.ok || !response.body) throw new Error("无法启动离线诊断");
+        const reader=response.body.getReader(), decoder=new TextDecoder();
+        let pending="";
+        for(;;){
+          const {done,value}=await reader.read();
+          pending+=decoder.decode(value,{stream:!done});
+          const rows=pending.split("\n");
+          pending=rows.pop();
+          rows.forEach(handle);
+          if(done){handle(pending);break;}
+        }
+        if (!finished) fail("诊断连接已结束，未收到分析结果。");
+      } catch(error) {fail(error.message);}
+      finally {delete workspace.dataset.replayBusy;controls();}
     };
-  } catch(error) {output.textContent=error.message;}
+    controls();
+  } catch(error) {
+    status(error.message,"error");
+    select.replaceChildren(new Option("案例加载失败",""));
+    ui("case-load-status").textContent="案例加载失败，请刷新页面后重试。";
+    controls();
+  }
 })();
+
+
 
 

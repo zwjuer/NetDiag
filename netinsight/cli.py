@@ -9,7 +9,7 @@ from lab import CASES, Lab
 
 STRATEGIES=("rules","7b_only","30b_only","adaptive")
 
-def run(case,strategy,emit=None,symptom=None,feedback=None):
+def run(case,strategy,emit=None,symptom=None,feedback=None,fast_verify=False):
     def phase(kind, **details):
         if emit is not None:
             emit(kind, **details)
@@ -20,7 +20,7 @@ def run(case,strategy,emit=None,symptom=None,feedback=None):
         phase("injected", location=location)
         started=time.monotonic()
         phase("diagnosing")
-        result=diagnose(lab,strategy,emit,symptom=symptom,feedback=feedback)
+        result=diagnose(lab,strategy,emit,symptom=symptom,feedback=feedback,fast_verify=fast_verify)
         elapsed=time.monotonic()-started
     phase("restoring", fault_type=result["fault_type"], location=result["location"])
     with Lab():
@@ -106,4 +106,5 @@ def main():
 
 if __name__=="__main__":
     sys.exit(main())
+
 

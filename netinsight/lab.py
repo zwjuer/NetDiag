@@ -7,11 +7,27 @@ import time
 IPS = {f"h{i}": f"10.0.0.{i}" for i in range(1, 5)}
 EDGES = [("h1","s4"),("h2","s5"),("h3","s2"),("h4","s6"),("s1","s2"),("s2","s3"),("s1","s4"),("s1","s5"),("s3","s6")]
 LINKS = ["s1:s2", "s2:s3"]
+LINK_IDS = [f"{source}:{target}" for source,target in EDGES]
 TYPES = ("normal","link_down","packet_loss","high_latency","dns_error","web_error")
 CASES = {f"{kind}-{i+1}": (kind, i) for kind in TYPES for i in range(5)}
 SYMPTOM = "Inspect the lab network and identify any fault."
 SERVICES = {"dns_error": "h3/dns", "web_error": "h4/http"}
 
+
+def path_links(source, target):
+    queue = [(source, [])]
+    seen = {source}
+    for node, route in queue:
+        if node == target:
+            return route
+        for (a,b), edge in zip(EDGES,LINK_IDS):
+            if node not in (a,b):
+                continue
+            peer = b if node==a else a
+            if peer not in seen:
+                seen.add(peer)
+                queue.append((peer,[*route,edge]))
+    return []
 
 def fault_plan(items):
     if not isinstance(items, list) or not 1 <= len(items) <= 4:
@@ -27,7 +43,8 @@ def fault_plan(items):
         if kind in SERVICES:
             allowed = location == SERVICES[kind]
         else:
-            allowed = kind in ("link_down", "packet_loss", "high_latency") and location in LINKS
+            allowed = (kind == "link_down" and location in LINK_IDS or
+                       kind in ("packet_loss", "high_latency") and location in LINKS)
         if not allowed or location in locations:
             raise ValueError("请选择匹配的仿真位置，每处最多添加一条故障。")
         if kind == "packet_loss" and not (type(value) is int and 1 <= value <= 90):
@@ -119,8 +136,8 @@ class Lab:
 
     def probe(self, name, source, target):
         if name == "ip_link":
-            if f"{source}:{target}" not in LINKS:
-                raise ValueError("Invalid emulated backbone link")
+            if f"{source}:{target}" not in LINK_IDS:
+                raise ValueError("Invalid emulated link")
             interface, _ = self.nodes[source].connectionsTo(self.nodes[target])[0]
             return self.observe(name, source, target, ["ip", "-j", "link", "show", "dev", interface.name])
         if source not in IPS or target not in IPS or (source == target and name not in ("dig","curl")):
@@ -161,7 +178,8 @@ class Lab:
                     values["bits_per_second"] = structured["end"]["sum_received"]["bits_per_second"]
             except (KeyError, IndexError, TypeError, ValueError):
                 ok = False
-        return {"name":name,"source":source,"target":target,"ok":ok,"status":status,
+        return {"name":name,"source":source,"target":target,"ok":ok,"status":status,"command":command,
                 "loss":float(loss[1]) if loss else None,"rtt":float(rtt[1]) if rtt else None,
                 "elapsed_ms":round(1000*(time.monotonic()-started)),"stdout":out[:1500], **values}
+
 

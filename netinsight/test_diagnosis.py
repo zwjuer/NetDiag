@@ -14,7 +14,7 @@ class FakeLab:
                             (name=="curl" and self.fault=="web_error")),
                     loss={"link_down":100,"packet_loss":40}.get(self.fault,0) if effect else 0,
                     rtt=70 if effect and self.fault=="high_latency" else 1,
-                    link_up=self.fault!="link_down")
+                    link_up=not (self.fault=="link_down" and (source,target)==("s1","s2")))
 
 class DiagnosticsTest(unittest.TestCase):
     def test_rules(self):
@@ -74,5 +74,65 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual([(item["type"],item["location"]) for item in result["findings"]],
                          [("high_latency","s1:s2"),("web_error","h4/http")])
 
-if __name__=="__main__":
+class EvidenceClosureTest(unittest.TestCase):
+    def test_observed_link_down_does_not_need_another_model_response(self):
+        action = '{"kind":"probe","tool":"ping","source":"h1","target":"h3"}'
+        with patch("diagnosis.complete",return_value=action) as provider:
+            result = diagnose(FakeLab("link_down"),"7b_only",fast_verify=True)
+        self.assertEqual(result["decision_source"],"verified_observations")
+        self.assertEqual(result["location"],"s1:s2")
+        self.assertEqual([p["name"] for p in result["probes"] if p["id"] in result["evidence"]],["ping","ip_link"])
+        provider.assert_called_once()
+
+
+
+    def test_model_run_surveys_for_secondary_faults_after_link_confirmation(self):
+        lab = FakeLab("link_down")
+        original = lab.probe
+
+        def probe(name, source, target):
+            observation = original(name, source, target)
+            if (name, source, target) == ("curl", "h4", "h4"):
+                observation["ok"] = False
+            return observation
+
+        action = '{"kind":"probe","tool":"ping","source":"h1","target":"h3"}'
+        with patch("diagnosis.complete", return_value=action), patch.object(lab, "probe", side_effect=probe):
+            result = diagnose(lab, "adaptive", multiple=True, fast_verify=True)
+
+        self.assertEqual(result["fault_type"], "multiple")
+        findings = {item["location"]: item for item in result["findings"]}
+        self.assertEqual({location: item["type"] for location, item in findings.items()},
+                         {"s1:s2": "link_down", "h4/http": "web_error"})
+        observations = {row["id"]: row for row in result["probes"]}
+        evidence = observations[findings["h4/http"]["evidence"][0]]
+        self.assertEqual((evidence["name"], evidence["source"], evidence["target"]), ("curl", "h4", "h4"))
+        self.assertFalse(evidence["ok"])
+        self.assertEqual(len([row for row in observations.values()
+                              if row["name"] == "ip_link" and row["source"] == "s1" and row["target"] == "s2"]), 1)
+
+
+
+    def test_ping_unreachable_without_loss_checks_interfaces_before_escalating(self):
+        lab = FakeLab("normal")
+        original = lab.probe
+
+        def probe(name, source, target):
+            result = original(name, source, target)
+            if (name, source, target) == ("ping", "h1", "h3"):
+                result.update(ok=False, loss=None, status="observed", stdout="Network is unreachable")
+            if (name, source, target) == ("ip_link", "h1", "s4"):
+                result["link_up"] = False
+            return result
+
+        action = '{"kind":"probe","tool":"ping","source":"h1","target":"h3"}'
+        with patch("diagnosis.complete", return_value=action) as model, patch.object(lab, "probe", side_effect=probe):
+            result = diagnose(lab, "adaptive", multiple=True, fast_verify=True)
+        model.assert_called_once()
+        self.assertEqual(result["model_calls"], {"SMALL":1, "LARGE":0})
+        self.assertEqual(result["location"], "h1:s4")
+        self.assertFalse(result["probes"][result["evidence"][0]-1]["link_up"])
+
+
+if __name__ == "__main__":
     unittest.main()

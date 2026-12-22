@@ -32,7 +32,7 @@ class AnalysisReportTest(unittest.TestCase):
         self.assertNotIn("withheld-label",prompt)
         self.assertNotIn("withheld-case",prompt)
         self.assertIn("Cannot connect",prompt)
-        self.assertEqual(report["source"],"30B")
+        self.assertEqual(report["source"],"35B")
 
     def test_model_cannot_cite_an_unknown_probe(self):
         reply = json.dumps(dict(reasoning=["结论 [E42]"],alternatives=["待测"],steps=["复测"],limitations=["待验证"]))

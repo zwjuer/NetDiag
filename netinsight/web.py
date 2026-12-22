@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from cli import STRATEGIES, run as run_preset
-from analysis_report import base_report, model_report
+from analysis_report import base_report, deep_online_report
 from diagnosis import diagnose, settings
 from lab import CASES, EDGES, IPS, SYMPTOM, Lab, fault_plan
 
@@ -72,7 +72,7 @@ def model_tier():
     configured = models_configured()
     if configured["large"]:
         return "LARGE"
-    return "SMALL" if configured["small"] else None
+    return None
 
 
 def load_report(run):
@@ -98,7 +98,7 @@ def execute(record, done):
             emit("diagnosing")
             started = time.monotonic()
             output = diagnose(lab, record["strategy"], emit, multiple=True,
-                              symptom=record["symptom"], feedback=record.get("prior_feedback"))
+                              symptom=record["symptom"], feedback=record.get("prior_feedback"), fast_verify=True)
             findings = output.get("findings")
             if findings is None:
                 findings = [{"type":output["fault_type"],"location":output["location"],"evidence":output["evidence"]}] if output["location"] else []
@@ -111,7 +111,7 @@ def execute(record, done):
             terminal = {"phase":"completed", "result":result}
             return
         result = run_preset(record["case"],record["strategy"],emit,
-                            symptom=record["symptom"], feedback=record.get("prior_feedback"))
+                            symptom=record["symptom"], feedback=record.get("prior_feedback"), fast_verify=True)
         for key in ("expected","expected_location"):
             result.pop(key)
         terminal = {"phase":"completed","result":result}
@@ -334,22 +334,25 @@ class Api(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 return self.send(500, {"error":"报告文件无法读取。"})
         if not available:
-            return self.send(422, {"error":"生成模型分析需要至少一个已配置的模型，并且本次有实测证据。"})
+            return self.send(422, {"error":"深入分析需要配置 35B 模型，并且本次有实测证据。"})
         run_id = run["id"]
         with lock:
             if run_id in analyzing:
                 return self.send(409, {"error":"这份报告正在生成。"})
             analyzing.add(run_id)
         try:
-            report = model_report(run,tier)
+            report = deep_online_report(run, settings()["LARGE_MODEL_ID"])
             ANALYSES.mkdir(parents=True,exist_ok=True)
             path = report_path(run_id)
             temporary = path.with_suffix(".tmp")
             temporary.write_text(json.dumps(report, ensure_ascii=False), encoding="utf-8")
             temporary.replace(path)
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
-            logger.warning("Report generation failed for %s: %s", run_id, type(error).__name__)
-            return self.send(502, {"error":"模型暂时不可用，或输出未通过证据校验。实测记录仍可查看。"})
+        except (OSError, RuntimeError) as error:
+            logger.warning("35B report transport failed for %s: %s", run_id, type(error).__name__)
+            return self.send(503, {"error":"35B 模型接口暂不可达。实测记录仍可查看。"})
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            logger.warning("Report validation failed for %s: %s", run_id, type(error).__name__)
+            return self.send(502, {"error":"35B 输出未通过报告格式或证据校验。实测记录仍可查看。"})
         finally:
             with lock:
                 analyzing.discard(run_id)
@@ -365,4 +368,5 @@ if __name__ == "__main__":
         except KeyboardInterrupt:
             if manual and not active and not changing:
                 manual[0].__exit__()
+
 

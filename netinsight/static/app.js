@@ -8,9 +8,9 @@ const faultNames = {
 };
 const strategies = {
   rules: ["规则引擎", "用实际探测结果按规则判断故障类型和位置。", []],
-  "7b_only": ["仅 7B", "由 7B 选择下一步检测并生成结论。", ["small"]],
-  "30b_only": ["仅 30B", "由 30B 独立分析工具观测。", ["large"]],
-  adaptive: ["7B → 30B 协同", "先由 7B 诊断，证据不足时把已有观测交给 30B。", ["small", "large"]]
+  "7b_only": ["仅 8B", "由 7B 选择下一步检测并生成结论。", ["small"]],
+  "30b_only": ["仅 35B", "由 35B 独立分析工具观测。", ["large"]],
+  adaptive: ["8B → 35B 协同", "先由 7B 诊断，证据不足时把已有观测交给 35B。", ["small", "large"]]
 };
 const phases = {
   queued: "已排队", baseline: "建立基线", injected: "注入完成",
@@ -31,10 +31,10 @@ const suggestions = {
   web_error:"确认 HTTP 服务监听正常，再用 curl 复测。",
   unknown:"检查工具观测和模型调用事件，确认还缺少哪些证据。"
 };
-let config, record, busy = false, polling, selectedNode;
+let config, record, busy = false, polling;
 let draft = [], injection, editing = false;
 let currentAnalysis, analysisRun;
-const nodeButtons = new Map();
+const topologyViews = {};
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -83,12 +83,27 @@ function liveCase() {
   return config.custom ? "custom" : "normal-1";
 }
 
+function isReplayMode() {
+  const {stage, source, setup} = $("workspace").dataset;
+  return stage === "result" ? source === "replay" : setup === "replay";
+}
+
 function strategyNote() {
+  const replay = isReplayMode();
+  const ruleOption = $("strategy").querySelector('option[value="rules"]');
+  if (ruleOption) ruleOption.disabled = replay;
+  if (replay && $("strategy").value === "rules") {
+    const available = [...$("strategy").options].find(option =>
+      !option.disabled && strategies[option.value][2].every(tier => config.models[tier]));
+    if (available) $("strategy").value = available.value;
+  }
   const current = strategies[$("strategy").value];
-  const missing = current[2].filter(tier => !config.models[tier]).map(tier => tier === "small" ? "7B" : "30B");
+  const missing = current[2].filter(tier => !config.models[tier]).map(tier => tier === "small" ? "8B" : "35B");
   $("strategy-selection").textContent = "诊断策略 · " + current[0];
   $("strategy-detail").textContent = missing.length ? "待配置 " + missing.join("、") + " 的 vLLM 接口。" : current[1];
-  $("start").disabled = busy || Boolean(missing.length) || !$("symptom").value.trim();
+  const replayUnavailable = replay && (!$("replay-case").value || current[2].length === 0 || !window.startReplay);
+  $("start").disabled = busy || $("workspace").dataset.replayBusy === "true" || Boolean(missing.length) || replayUnavailable;
+  if (replay && current[2].length === 0) $("strategy-detail").textContent = "离线回放需要已配置的模型策略。";
   const modelStrategy = current[2].length && !missing.length;
   const sameEnvironment = record?.case === liveCase();
   $("retry").disabled = busy || !modelStrategy || !sameEnvironment ||
@@ -99,9 +114,15 @@ function strategyNote() {
 }
 
 function controls() {
-  for (const id of ["strategy", "symptom", "retry-feedback"]) $(id).disabled = !config || busy;
+  for (const id of ["strategy", "symptom", "retry-feedback", "replay-case", "setup-mode"]) $(id).disabled = !config || busy || $("workspace").dataset.replayBusy === "true";
   $("download").disabled = !record?.result;
-  if (config) $("manual-notice").textContent = config.custom ? "已连接有故障注入的实验网络。" : "当前没有注入故障，将检测正常基线。";
+  if (config) {
+    const replay = isReplayMode();
+    $("control-heading").textContent = replay ? "离线回放诊断" : "配置故障后诊断";
+    $("manual-notice").hidden = replay && $("workspace").dataset.stage === "result";
+    $("manual-notice").textContent = replay ? "使用所选 NIKA 案例的历史观测。"
+      : config.custom ? "已连接有故障注入的实验网络。" : "当前没有注入故障，将检测正常基线。";
+  }
   $("restore-link").hidden = !config?.custom || record?.case !== "custom";
   if (config) strategyNote();
 }
@@ -111,36 +132,36 @@ function status(message, type="") {
   $("control-status").replaceChildren(node("span", "", type === "error" ? "dot" : "dot ready"), " " + message);
 }
 
-function selectNode(id) {
-  selectedNode = id;
-  for (const [key, button] of nodeButtons) {
-    button.classList.toggle("selected", key === id);
-    button.setAttribute("aria-pressed", key === id ? "true" : "false");
-  }
-  const peers = config.edges.filter(edge => edge.includes(id)).map(edge => edge.find(peer => peer !== id));
-  $("node-detail").textContent = id + (config.hosts[id] ? "  ·  " + config.hosts[id] : "") + "  ·  邻接 " + peers.join("、");
-}
-
-function buildGraph() {
+function buildGraph(id, count, detail, redraw) {
+  const container = $(id);
+  const buttons = new Map();
   const ids = [...new Set(config.edges.flat())];
-  $("topology-count").textContent = Object.keys(config.hosts).length + " 主机 / " +
-    (ids.length-Object.keys(config.hosts).length) + " 交换机";
+  const hosts = Object.keys(config.hosts).length;
+  $(count).textContent = hosts + " 主机 / " + (ids.length - hosts) + " 交换机";
   for (const id of ids) {
     const point = layout[id];
     if (!point) continue;
-    const button = node("button", undefined, "graph-node " + (config.hosts[id] ? "" : "switch"));
+    const label = services[id] || "交换机";
+    const button = node("button", undefined, "graph-node" + (config.hosts[id] ? "" : " switch"));
     button.type = "button";
     button.style.left = point[0]*100 + "%";
     button.style.top = point[1]*100 + "%";
-    button.append(node("b", id), node("small", services[id] || "交换机"));
-    button.setAttribute("aria-label", id + " " + (services[id] || "交换机"));
+    button.append(node("b", id), node("small", label));
+    button.setAttribute("aria-label", id + " " + label);
     button.setAttribute("aria-pressed", "false");
-    button.onclick = () => selectNode(id);
-    nodeButtons.set(id, button);
-    $("nodes").append(button);
+    button.onclick = () => {
+      for (const [key, peerButton] of buttons) {
+        peerButton.classList.toggle("selected", key === id);
+        peerButton.setAttribute("aria-pressed", String(key === id));
+      }
+      const peers = config.edges.filter(edge => edge.includes(id)).map(edge => edge.find(peer => peer !== id));
+      $(detail).textContent = id + (config.hosts[id] ? "  ·  " + config.hosts[id] : "") + "  ·  邻接 " + peers.join("、");
+    };
+    buttons.set(id, button);
+    container.querySelector(".graph-nodes").append(button);
   }
-  new ResizeObserver(drawGraph).observe($("graph"));
-  drawGraph();
+  topologyViews[id] = {container, buttons};
+  new ResizeObserver(redraw).observe(container);
 }
 
 function routeBetween(source, target) {
@@ -159,34 +180,38 @@ function routeBetween(source, target) {
   return [];
 }
 
-function drawGraph() {
-  if (!config || $("workspace").hidden || $("run-topology").hidden) return;
-  const canvas = $("graph").querySelector("canvas");
-  const {width, height} = $("graph").getBoundingClientRect();
+function paintGraph(view, findings, pending = [], probe) {
+  if (!view) return;
+  const {container, buttons} = view;
+  const {width, height} = container.getBoundingClientRect();
+  if (!width || !height) return;
+  const canvas = container.querySelector("canvas");
   const ratio = devicePixelRatio || 1;
   canvas.width = Math.round(width * ratio);
   canvas.height = Math.round(height * ratio);
   const pen = canvas.getContext("2d");
   pen.scale(ratio, ratio);
-  const lastProbe = record?.events?.filter(event => event.kind === "probe_started").at(-1);
-  const highlighted = routeBetween(lastProbe?.source,lastProbe?.target);
-  const findings = record?.result?.findings?.map(item => item.location) ||
-    [record?.result?.location || record?.events?.find(event => event.kind === "restoring")?.location].filter(Boolean);
-  for (const [id, button] of nodeButtons) {
-    button.classList.toggle("observed", [lastProbe?.source,lastProbe?.target].includes(id));
-    button.classList.toggle("problem", findings.some(location => location.split("/")[0] === id));
+  const highlighted = routeBetween(probe?.source, probe?.target);
+  for (const [id, button] of buttons) {
+    const failed = findings.some(location => location.split("/")[0] === id);
+    button.classList.toggle("observed", [probe?.source, probe?.target].includes(id));
+    button.classList.toggle("problem", failed);
+    button.classList.toggle("pending", !failed && pending.some(location => location.split("/")[0] === id));
   }
   for (const edge of config.edges) {
     const [a,b] = edge;
     if (!layout[a] || !layout[b]) continue;
     const [x1,y1] = [layout[a][0]*width,layout[a][1]*height];
     const [x2,y2] = [layout[b][0]*width,layout[b][1]*height];
-    const failure = findings.includes(edge.join(":")) || findings.includes([b,a].join(":"));
-    const probe = highlighted.includes(edge.join(":"));
+    const key = edge.join(":");
+    const reversed = [b,a].join(":");
+    const failed = findings.includes(key) || findings.includes(reversed);
+    const planned = pending.includes(key) || pending.includes(reversed);
+    const observed = highlighted.includes(key);
     pen.beginPath();
-    pen.strokeStyle = failure ? "#fc987a" : probe ? "#67e0ba" : "#607d92";
-    pen.lineWidth = failure || probe ? 2.5 : 1.3;
-    pen.setLineDash(failure ? [6,4] : []);
+    pen.strokeStyle = failed ? "#fc987a" : planned ? "#ffb454" : observed ? "#67e0ba" : "#607d92";
+    pen.lineWidth = failed || planned || observed ? 2.5 : 1.3;
+    pen.setLineDash(failed || planned ? [6,4] : []);
     pen.moveTo(x1,y1);
     pen.lineTo(x1,(y1+y2)/2);
     pen.lineTo(x2,(y1+y2)/2);
@@ -195,8 +220,27 @@ function drawGraph() {
   }
 }
 
+function drawGraph() {
+  const lastProbe = record?.events?.filter(event => event.kind === "probe_started").at(-1);
+  const findings = record?.result?.findings?.map(item => item.location) ||
+    [record?.result?.location || record?.events?.find(event => event.kind === "restoring")?.location].filter(Boolean);
+  paintGraph(topologyViews.graph, findings, [], lastProbe);
+}
+
+function drawInjectionGraph() {
+  const injected = injection?.active ? injection.faults : [];
+  const pending = injection?.active ? [] : [...new Set([...draft.map(item => item.location),
+    ...(previewLocation ? [previewLocation] : [])])];
+  paintGraph(topologyViews["injection-graph"], injected.map(item => item.location), pending);
+  if (!injection) return;
+  $("injection-graph-status").textContent = injected.length
+    ? "已生效 · " + injected.map(formatFault).join("、")
+    : pending.length ? "待注入 · " + pending.map(place => place.replace(":", " ↔ ")).join("、")
+    : "选择故障位置后即可预览。";
+}
+
 function eventText(event) {
-  const tier = {SMALL:"7B",LARGE:"30B"}[event.tier] || "模型";
+  const tier = {SMALL:"8B",LARGE:"35B"}[event.tier] || "模型";
   if (event.kind.startsWith("agent_") && typeof event.message === "string") {
     return event.kind === "agent_plan" && event.tier ? tier + " · " + event.message : event.message;
   }
@@ -214,7 +258,8 @@ function eventText(event) {
     probe_started: event.name + " 探测 " + event.source + " → " + event.target,
     probe: observed || "工具已返回观测",
     model: tier + " 推理请求 #" + event.attempt,
-    model_switch: "切换到 30B，携带 " + event.evidence_count + " 项观测",
+    small_conclusion: "8B 已给出初步诊断结论",
+    model_switch: "切换到 35B，携带 " + event.evidence_count + " 项观测",
     model_error: tier + " 调用异常 · " + event.error,
     restoring: "诊断结论已生成，重建网络并复测",
     completed: "已验证 DNS 与 HTTP 恢复",
@@ -242,8 +287,28 @@ function evidence(probe, cited, opened) {
   return detail;
 }
 
+function timelineItem(message, stage, at, tone = "") {
+  const item = node("li", undefined, "timeline-item");
+  const slug = tone ? " " + tone : "";
+  const content = node("div", undefined, "timeline-event");
+  if (stage) content.append(node("span", stage, "timeline-stage" + slug));
+  content.append(node("b", message));
+  const timestamp = node("time", time(at));
+  if (at) timestamp.dateTime = at;
+  item.append(node("span", "", "dot" + slug), content, timestamp);
+  return item;
+}
+
+function showSymptomSummary(symptom, feedback) {
+  const summary = $("symptom-summary");
+  summary.hidden = !symptom && !feedback;
+  summary.replaceChildren();
+  if (symptom) summary.append(node("strong", "故障现象"), node("span", symptom));
+  if (feedback) summary.append(node("strong", "复测反馈"), node("span", feedback));
+}
+
 function render() {
-  if (!record) return;
+  if (!record || $("workspace").dataset.source === "replay") return;
   $("run-topology").hidden = $("run-stats").hidden = $("run-details").hidden = false;
   $("diagnosis-grid").classList.remove("collecting");
   const result = record.result;
@@ -251,43 +316,36 @@ function render() {
   $("analysis-jump").hidden = !result;
   if (result && record.id !== analysisRun) loadAnalysis(record.id);
   const events = record.events || [];
-  const symptomSummary = $("symptom-summary");
-  const feedback = record.prior_feedback?.note || record.feedback;
-  symptomSummary.hidden = !record.symptom && !feedback;
-  symptomSummary.replaceChildren();
-  if (record.symptom) symptomSummary.append(node("strong","故障现象"),node("span",record.symptom));
-  if (feedback) symptomSummary.append(node("strong","复测反馈"),node("span",feedback));
+  const timelineScroll = $("timeline-scroll").scrollTop;
+  const evidenceScroll = $("evidence-scroll").scrollTop;
+  showSymptomSummary(record.symptom, record.prior_feedback?.note || record.feedback);
   const probes = result?.probes || events.filter(event => event.kind === "probe").map(event => event.probe);
-  $("stat-fault").textContent = result ? fault(result.fault_type) : phases[record.phase];
+  const modelFailed = Boolean(result && !probes.length && events.some(event => event.kind === "model_error"));
+  $("stat-fault").textContent = modelFailed ? "模型接口调用失败" : result?.decision_source === "symptom_not_reproduced" ? "未复现访问故障" : result ? fault(result.fault_type) : phases[record.phase];
   $("stat-time").textContent = result ? Number(result.seconds).toFixed(2) + " s" : "—";
   $("stat-probes").textContent = probes.length + " 次";
   $("stat-restore").textContent = result?.baseline_restored ? "已通过" : result?.comparison ? "手动恢复" : "—";
-  $("run-phase").textContent = phases[record.phase];
-  $("run-phase").className = "pill " + (result ? "success" : record.phase === "failed" ? "error" : "");
+  $("run-phase").textContent = modelFailed ? "模型调用失败" : phases[record.phase];
+  $("run-phase").className = "pill " + (modelFailed || record.phase === "failed" ? "error" : result ? "success" : "");
   $("evidence-count").textContent = probes.length + " 项";
-  $("evidence-note").textContent = result?.location ? "故障位置 · " + result.location : "支持展开命令的实际输出";
+  const findings = result?.findings || [];
+  $("evidence-note").textContent = findings.length > 1
+    ? "已确认 " + findings.length + " 处 · " + findings.map(formatFault).join("、")
+    : result?.location ? "故障位置 · " + result.location : "支持展开命令的实际输出";
 
   const opened = new Set([...$("evidence").querySelectorAll("details[open]")].map(detail => detail.dataset.probe));
   const cited = new Set(result?.evidence || []);
   $("evidence").replaceChildren(...(probes.length ? probes.map(probe => evidence(probe,cited.has(probe.id),opened.has(String(probe.id)))) :
-    [node("p","等待第一条探测结果。","empty")]));
-  const currentScroll = $("timeline").scrollTop;
+    [node("p",modelFailed ? "模型接口调用失败，本次未执行探测。" : result ? "本次没有采集到探测数据。" : "等待第一条探测结果。","empty")]));
   $("timeline").replaceChildren(...(events.length ? events.map(event => {
-    const item = node("li", undefined, "timeline-item");
     const adjustment = ["agent_replan","model_switch","model_error","failed"].includes(event.kind);
-    const content = node("div", undefined, "timeline-event");
-    const stage = stages[event.kind];
-    if (stage) content.append(node("span",stage,adjustment ? "timeline-stage adjust" : "timeline-stage"));
-    content.append(node("b",eventText(event)));
-    item.append(node("span","",adjustment ? "dot warn" : "dot"),content,node("time",time(event.at)));
-    return item;
+    return timelineItem(eventText(event), stages[event.kind], event.at, adjustment ? "adjust" : "");
   }) : [node("li","已提交仿真实验。","empty")]));
-  $("timeline").scrollTop = currentScroll;
   $("recommendation").hidden = !result;
-  if (result) $("recommendation").textContent = result.suggestion || suggestions[result.fault_type] || "";
+  if (result) $("recommendation").textContent = modelFailed ? "请检查模型服务的网络连接或 SSH 转发，然后重新诊断。" : result.suggestion || suggestions[result.fault_type] || "";
   $("feedback-panel").hidden = !(result && record.phase === "completed" && record.id);
   const comparison = $("comparison");
-  comparison.hidden = !result?.comparison;
+  comparison.hidden = modelFailed || !result?.comparison;
   if (result?.comparison) {
     const details = node("details");
     const current = result.comparison;
@@ -297,6 +355,8 @@ function render() {
     details.append(node("summary","标签对照 · 命中 " + current.matches + " / " + current.total + " 处"),list);
     comparison.replaceChildren(details);
   }
+  $("timeline-scroll").scrollTop = timelineScroll;
+  $("evidence-scroll").scrollTop = evidenceScroll;
   const failure = record.error || record.save_error;
   status(failure || (caseLabel(record.case) + " · " + phases[record.phase]), failure ? "error" : "");
   controls();
@@ -306,13 +366,20 @@ function render() {
 function showAnalysis(data) {
   currentAnalysis = data;
   const isModel = data.source !== "observations";
-  $("analysis-source").textContent = isModel ? data.source + " 分析 · 含原始实测摘要" : "由真实检测记录整理";
-  $("analysis-generate").disabled = !data.model_available;
-  $("analysis-export").disabled = false;
-  $("analysis-status").textContent = data.model_available ? "" : "大模型接口待配置，或本次没有可供分析的探测结果。";
-  $("analysis-sections").replaceChildren(...data.sections.map(section => {
+  $("analysis-source").textContent = isModel ? (data.model || data.source) + " 深入分析 · 基于本次实测证据" : "由真实检测记录整理";
+  if ($("workspace").dataset.source !== "replay") {
+    $("analysis-generate").disabled = !data.model_available;
+    $("analysis-export").disabled = false;
+  }
+  $("analysis-status").textContent = isModel ? "深入分析报告已生成。" : data.model_available ? "" : "35B 接口待配置，或本次没有可供分析的探测结果。";
+  renderReportSections($("analysis-sections"), data.sections);
+}
+
+function renderReportSections(container, sections) {
+  container.replaceChildren(...sections.map(section => {
     const card = node("section", undefined, "analysis-section");
     const list = node("ul");
+    if (section.title === "检测证据") card.classList.add("report-evidence");
     for (const item of section.items) list.append(node("li",item));
     card.append(node("h3",section.title),list);
     return card;
@@ -335,10 +402,11 @@ async function loadAnalysis(id) {
 }
 
 async function generateAnalysis() {
+  if (isReplayMode()) return generateReplayAnalysis();
   const id = record?.id;
   if (!id) return;
   $("analysis-generate").disabled = true;
-  $("analysis-status").textContent = "正在根据本次检测证据生成分析…";
+  $("analysis-status").textContent = "正在调用 35B，根据已有检测证据生成报告…";
   try {
     const data = await api("/api/runs/" + id + "/report", {
       method:"POST",headers:{"Content-Type":"application/json"}
@@ -352,15 +420,19 @@ async function generateAnalysis() {
 }
 
 function exportAnalysis() {
-  if (!currentAnalysis) return;
-  const text = ["# 故障诊断报告", "", "来源：" + $("analysis-source").textContent, "",
-    ...currentAnalysis.sections.flatMap(section =>
+  if (isReplayMode()) return exportReplayAnalysis();
+  if (currentAnalysis) downloadReport(currentAnalysis.id, $("analysis-source").textContent, currentAnalysis.sections);
+}
+
+function downloadReport(id, source, sections) {
+  const text = ["# 故障诊断报告", "", "来源：" + source, "",
+    ...sections.flatMap(section =>
       ["## " + section.title,"",...section.items.map(item => "- " + item),""])
   ].join("\n");
   const url = URL.createObjectURL(new Blob([text],{type:"text/markdown;charset=utf-8"}));
   const link = node("a");
   link.href = url;
-  link.download = "故障诊断报告-" + currentAnalysis.id + ".md";
+  link.download = "故障诊断报告-" + id + ".md";
   link.click();
   setTimeout(() => URL.revokeObjectURL(url),1000);
 }
@@ -392,7 +464,6 @@ async function start(retry=false) {
   if (busy || !config) return;
   const previous = record;
   const symptom = $("symptom").value.trim();
-  if (!symptom && !retry) return;
   const data = {strategy:$("strategy").value, symptom};
   if (retry) {
     const feedback = $("retry-feedback").value.trim();
@@ -410,6 +481,7 @@ async function start(retry=false) {
     data.case = liveCase();
     if (retry && previous.case !== data.case) throw new Error("当前实验网络已更换，请发起新的诊断。");
     record = {...data, phase:"queued", events:[]};
+    window.showDiagnosisResult?.("online");
     render();
     const started = await api("/api/runs", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
     $("retry-feedback").value = "";
@@ -462,7 +534,7 @@ async function loadHistory() {
           record = await api("/api/runs/" + row.id);
           $("symptom").value = record.symptom || "";
           $("retry-feedback").value = "";
-          location.hash = "workspace";
+          window.showDiagnosisResult?.("online");
           render();
         } catch (error) {
           target.prepend(node("p", error.message, "empty"));
@@ -500,7 +572,7 @@ async function loadEvaluation() {
     smoke.replaceChildren(data.smoke.length ? table(["场景","诊断结论","位置","耗时","检测次数","恢复"], data.smoke.map(row =>
       [caseLabel(row.case),fault(row.fault_type),row.location,Number(row.seconds).toFixed(2) + " s",
        row.probes.length,row.baseline_restored ? "已通过" : "—"])) : node("p","暂无代表场景验收记录。","empty"));
-    benchmark.replaceChildren(data.benchmark.length ? table(["策略","完成 / 总计","类型准确率","位置准确率","平均耗时","30B 调用比例"], data.benchmark.map(row =>
+    benchmark.replaceChildren(data.benchmark.length ? table(["策略","完成 / 总计","类型准确率","位置准确率","平均耗时","35B 调用比例"], data.benchmark.map(row =>
       [strategies[row.strategy]?.[0] || row.strategy,row.completed + " / " + row.attempted,
        percentage(row.type_correct,row.completed),percentage(row.fault_location_correct,row.fault_location_trials),
        row.mean_seconds ? Number(row.mean_seconds).toFixed(2) + " s" : "—",percentage(row.large_calls_runs,row.completed)])) :
@@ -511,8 +583,9 @@ async function loadEvaluation() {
 }
 
 function navigate() {
-  const name = location.hash.slice(1);
-  const view = ["overview","topology","workspace","injection","history","evaluation"].includes(name) ? name : "overview";
+  const route = location.hash.slice(1);
+  const name = route === "diagnosis-result" ? "workspace" : route;
+  const view = ["workspace","injection","history","evaluation"].includes(name) ? name : "workspace";
   for (const pane of document.querySelectorAll("[data-view]")) pane.hidden = pane.dataset.view !== view;
   for (const link of document.querySelectorAll("[data-route]")) {
     const current = link.dataset.route === view;
@@ -543,7 +616,8 @@ function formatFault(item) {
 
 function faultFields() {
   const [targets,label,min,max,initial] = faultOptions[$("fault-type").value];
-  $("fault-location").replaceChildren(...targets.map(target => new Option(target.replace(":", " ↔ "),target)));
+  const locations = $("fault-type").value === "link_down" && config ? config.edges.map(edge=>edge.join(":")) : targets;
+  $("fault-location").replaceChildren(...locations.map(target => new Option(target.replace(":", " ↔ "),target)));
   $("fault-param").hidden = !label;
   if (label) {
     $("fault-label").textContent = label;
@@ -551,7 +625,9 @@ function faultFields() {
   }
 }
 
+let previewLocation = null;
 function injectionControls() {
+  drawInjectionGraph();
   const locked = editing || !injection || injection.busy || busy;
   const rows = injection?.active ? injection.faults : draft;
   $("injection-phase").textContent = injection?.active ? "故障生效中" : "待配置";
@@ -569,6 +645,7 @@ function injectionControls() {
 async function loadInjection() {
   try {
     injection = await api("/api/injection");
+
     if (config) {
       config.custom = injection.active;
       controls();
@@ -576,6 +653,7 @@ async function loadInjection() {
     injectionControls();
   } catch (error) {
     $("injection-status").textContent = error.message;
+    $("injection-graph-status").textContent = "当前故障状态读取失败。";
   }
 }
 
@@ -589,6 +667,7 @@ async function changeInjection(reset) {
     const result = await api(endpoint,{method:"POST",headers:{"Content-Type":"application/json"},
       body:JSON.stringify(reset ? {} : {faults:draft})});
     if (!reset) draft = [];
+    previewLocation = null;
     $("injection-status").textContent = reset ? (result.restored ? "DNS 和 HTTP 基线已通过。" : "当前没有待恢复的故障。")
                                              : "故障已生效，可以进入诊断工作台。";
   } catch (error) {
@@ -602,7 +681,12 @@ async function changeInjection(reset) {
 function connectInjection() {
   for (const type of Object.keys(faultOptions)) $("fault-type").add(new Option(fault(type),type));
   faultFields();
-  $("fault-type").onchange = faultFields;
+  const previewSelection=()=>{
+    previewLocation=$("fault-location").value;
+    injectionControls();
+  };
+  $("fault-type").onchange = () => {faultFields();previewSelection();};
+  $("fault-location").onchange = previewSelection;
   $("add-fault").onclick = () => {
     const type = $("fault-type").value, location = $("fault-location").value;
     const hasParameter = Boolean(faultOptions[type][1]);
@@ -615,6 +699,7 @@ function connectInjection() {
       return;
     }
     draft.push({type,location,value:hasParameter ? Number($("fault-value").value) : null});
+    previewLocation = null;
     $("injection-status").textContent = "已加入清单，待注入。";
     injectionControls();
   };
@@ -627,10 +712,12 @@ async function init() {
   $("analysis-generate").onclick = generateAnalysis;
   $("analysis-export").onclick = exportAnalysis;
   connectInjection();
-  $("start").onclick = () => start();
+  $("start").onclick = () => {
+    if (isReplayMode()) window.startReplay?.();
+    else start();
+  };
   $("retry").onclick = () => start(true);
   $("retry-feedback").oninput = controls;
-  $("symptom").oninput = controls;
   $("strategy").onchange = strategyNote;
   $("download").onclick = () => {
     if (!record?.result) return;
@@ -653,14 +740,23 @@ async function init() {
     for (const strategy of config.strategies) $("strategy").add(new Option(strategies[strategy][0],strategy));
     $("strategy").value = config.models.small && config.models.large ? "adaptive"
       : config.models.small ? "7b_only" : config.models.large ? "30b_only" : "rules";
-    buildGraph();
+    buildGraph("graph", "topology-count", "node-detail", drawGraph);
+    buildGraph("injection-graph", "injection-graph-count", "injection-node-detail", drawInjectionGraph);
+    faultFields();
+    drawGraph();
+    drawInjectionGraph();
+
     controls();
-    if (config.active) follow(config.active);
+    if (config.active) {
+      window.showDiagnosisResult?.("online");
+      follow(config.active);
+    }
   } catch (error) {
     connect(false);
     status("连接工作台失败。请检查服务并刷新页面。","error");
   }
 }
 init();
+
 
 
