@@ -196,7 +196,7 @@ def run_agent(strategy, symptom, feedback, probe, notify, finish, observations, 
     last_probe = None
     for tier,cap in MODEL_STAGES[strategy]:
         if strategy=="adaptive" and tier=="LARGE":
-            events.append("7B → 35B: continuing from the observed evidence")
+            events.append("8B → 35B: continuing from the observed evidence")
             notify("model_switch", evidence_count=len(observations))
         for _ in range(cap-len(observations)+2):
             if time.monotonic()>=deadline:

@@ -55,8 +55,10 @@ def base_report(run):
     followup = ("已重建环境并通过 DNS、HTTP 基线检查。" if restored else
                 "此运行没有包含恢复复测。自定义注入可在故障注入页手动恢复。")
     counts = result["model_calls"]
-    summary = (f'策略 {run["strategy"]}，诊断耗时 {result["seconds"]:.2f} s，'
-               f'执行 {len(result["probes"])} 次探测，7B 请求 {counts["SMALL"]} 次、35B 请求 {counts["LARGE"]} 次。')
+    strategy = {"rules":"规则引擎", "7b_only":"仅 8B", "30b_only":"仅 35B",
+                "adaptive":"8B → 35B 协同"}.get(run["strategy"], run["strategy"])
+    summary = (f'策略 {strategy}，诊断耗时 {result["seconds"]:.2f} s，'
+               f'执行 {len(result["probes"])} 次探测，8B 请求 {counts["SMALL"]} 次、35B 请求 {counts["LARGE"]} 次。')
     sections = [
         {"title":"诊断结论","items":conclusions},
         {"title":"实际探测","items":[evidence_line(p) for p in result["probes"]] or ["本次没有可引用的探测。"]},
@@ -94,7 +96,7 @@ def model_report(run, tier):
     if not references or not references <= probe_ids:
         raise ValueError("Invalid or missing evidence references")
     report = base_report(run)
-    report["source"] = "35B" if tier=="LARGE" else "7B"
+    report["source"] = "35B" if tier=="LARGE" else "8B"
     report["sections"].extend(sections)
     return report
 

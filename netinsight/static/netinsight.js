@@ -194,6 +194,7 @@ function drawReplayGraph(edges) {
           case "not_captured": append(event.read+" · 该观测未采集", "调整计划", "adjust", at); break;
           case "switch": append("切换到 "+tier+"，继承 "+event.observations+" 条已读观测", "切换模型", "model", at); break;
           case "insufficient_evidence": append("当前证据不足", "证据判断", "adjust", at); break;
+          case "model_error": append(tier+" 推理服务调用失败", "模型异常", "adjust", at); break;
           case "invalid_model_response": append("模型响应未通过校验", "调整计划", "adjust", at); break;
           default: append(event.message || event.status, "", "", at);
         }
@@ -217,9 +218,10 @@ function drawReplayGraph(edges) {
           const references=result.evidence || [];
           const elapsed=((performance.now()-started)/1000).toFixed(2)+" s";
           status("历史观测分析已结束。");
-          ui("stat-fault").textContent=result.insufficient ? "证据不足" : "分析完成";
+          ui("stat-fault").textContent=result.failure === "model_error" ? "模型调用失败"
+            : result.failure ? "分析未完成" : result.insufficient ? "证据不足" : "分析完成";
           ui("stat-time").textContent=elapsed;
-          setPhase("分析完成","success");
+          setPhase(result.failure ? "分析未完成" : "分析结束", result.failure ? "error" : "success");
           append("已读取 "+reads+" 条历史观测", "分析完成");
           replayReport = {
             id:caseId, runId:frame.result.run_id,
@@ -246,8 +248,7 @@ function drawReplayGraph(edges) {
       try {
         const path="/api/replay/"+encodeURIComponent(caseId)+"/stream";
         const options={method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({strategy:ui("strategy").value,symptom:ui("symptom").value.trim()})};
-        let response=await fetch(path,options);
-        if(response.status===404) response=await fetch("http://127.0.0.1:8017"+path,options);
+        const response=await fetch(path,options);
         if(!response.ok || !response.body) throw new Error("无法启动离线诊断");
         const reader=response.body.getReader(), decoder=new TextDecoder();
         let pending="";

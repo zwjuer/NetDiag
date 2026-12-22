@@ -1,6 +1,7 @@
 import argparse
 import csv
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -72,7 +73,7 @@ def main():
     if any(not cfg.get(f"{tier}_MODEL_{field}") for tier in ("SMALL","LARGE") for field in ("BASE_URL","ID")):
         print("Configure both vLLM endpoints before running the four-strategy benchmark.",file=sys.stderr)
         return 2
-    folder=Path("reports")/time.strftime("%Y%m%d-%H%M%S")
+    folder=Path(os.environ.get("NETDIAG_REPORT_DIR", "reports"))/time.strftime("%Y%m%d-%H%M%S")
     folder.mkdir(parents=True)
     summary={}
     with (folder/"runs.jsonl").open("w",encoding="utf-8") as log:

@@ -8,9 +8,9 @@ const faultNames = {
 };
 const strategies = {
   rules: ["规则引擎", "用实际探测结果按规则判断故障类型和位置。", []],
-  "7b_only": ["仅 8B", "由 7B 选择下一步检测并生成结论。", ["small"]],
+  "7b_only": ["仅 8B", "由 8B 选择下一步检测并生成结论。", ["small"]],
   "30b_only": ["仅 35B", "由 35B 独立分析工具观测。", ["large"]],
-  adaptive: ["8B → 35B 协同", "先由 7B 诊断，证据不足时把已有观测交给 35B。", ["small", "large"]]
+  adaptive: ["8B → 35B 协同", "先由 8B 诊断，证据不足时把已有观测交给 35B。", ["small", "large"]]
 };
 const phases = {
   queued: "已排队", baseline: "建立基线", injected: "注入完成",

@@ -12,7 +12,10 @@ from starlette.concurrency import run_in_threadpool
 from web import Api, ROOT
 import replay
 
+from campus_access import configure_access
+
 app = FastAPI(title="NetInsight")
+configure_access(app)
 
 class LocalApi(Api):
     def __init__(self, path, headers, body):
